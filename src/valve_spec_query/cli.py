@@ -13,6 +13,10 @@ from valve_spec_query.core.wal_vault import ValvePolicy, ValveSpecError, WalVaul
 from valve_spec_query.dict_edition_gate.service import DictEditionGateService
 from valve_spec_query.dn_pn_lexer.service import DnPnLexerService
 from valve_spec_query.flange_canon_map.contracts import AliasEdge
+from valve_spec_query.flange_canon_map.edition_graph import (
+    alias_graph_digest,
+    merge_baseline_edges,
+)
 from valve_spec_query.flange_canon_map.service import FlangeCanonService
 from valve_spec_query.overpressure_blocker.service import OverpressureBlockerService
 from valve_spec_query.pressure_dict_hub.contracts import PressureRatingCurve
@@ -30,14 +34,31 @@ class ValveSpecRuntime:
         self.lexer = DnPnLexerService()
         self.canon = FlangeCanonService()
         self.dict_hub = PressureDictHubService(self.vault)
-        self.dict_hub.ensure_seed_edition(
-            aliases=(
-                AliasEdge('2"', "DN50", "DIAMETER", "GB/T", 1.0),
-                AliasEdge("Class150", "PN20", "PRESSURE", "ASME", 0.96),
-                AliasEdge("Class300", "PN50", "PRESSURE", "ASME", 0.96),
-                AliasEdge("突面", "FLANGE_RF", "FLANGE", "HG/T", 1.0),
-            )
+        baseline_aliases = (
+            AliasEdge('2"', "DN50", "DIAMETER", "GB/T", 1.0),
+            AliasEdge("Class150", "PN20", "PRESSURE", "ASME", 0.96),
+            AliasEdge("Class300", "PN50", "PRESSURE", "ASME", 0.96),
+            AliasEdge("突面", "FLANGE_RF", "FLANGE", "HG/T", 1.0),
         )
+        seed = self.dict_hub.ensure_seed_edition(aliases=baseline_aliases)
+        # Ensure the baseline edition persists its materialized effective graph so a
+        # later partial-alias cutover can inherit every category it does not touch.
+        if seed.status == "ACTIVE" and not seed.alias_graph_digest:
+            declared = merge_baseline_edges(
+                tuple(
+                    AliasEdge(a.src_term, a.dst_term, a.category, a.standard_system, a.weight,
+                              a.bidirectional, "declared", seed.edition_id, a.retract)
+                    for a in baseline_aliases
+                )
+            )
+            effective = tuple(
+                AliasEdge(e.src_term, e.dst_term, e.category, e.standard_system, e.weight,
+                          e.bidirectional, "declared", seed.edition_id, False)
+                for e in declared
+            )
+            self.vault.replace_effective_alias_rules(
+                seed.edition_id, effective, alias_graph_digest(effective)
+            )
         self.blocker = OverpressureBlockerService(self.dict_hub, self.policy)
         self.rewriter = ValveBeamRewriterService(
             vault=self.vault,

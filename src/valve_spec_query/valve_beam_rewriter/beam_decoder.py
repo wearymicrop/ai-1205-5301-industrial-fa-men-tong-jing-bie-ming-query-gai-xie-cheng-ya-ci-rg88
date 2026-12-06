@@ -20,11 +20,14 @@ ALLOWED_SLOT_TRANSITIONS: dict[str, tuple[str, ...]] = {
 
 @dataclass(frozen=True)
 class SlotCandidate:
-    """Candidate token at a given specification slot with log-probability."""
+    """Candidate token at a given specification slot with log-probability and provenance."""
 
     slot_tag: str
     token: str
     log_prob: float
+    origin: str = "declared"
+    source_edition_id: str | None = None
+    edge_weight: float = 1.0
 
 
 def wu_length_penalty(length: int, alpha: float = 0.65) -> float:
@@ -150,3 +153,15 @@ def score_candidate_log_prob(weight: float, hop_count: int) -> float:
     """Convert alias edge weight and conversion distance into bounded log-probability."""
     clamped = min(max(weight, 0.05), 1.0)
     return round(math.log(clamped) - 0.12 * float(max(0, hop_count)), 6)
+
+
+def combine_base_and_alias_score(base_confidence: float, weight: float, hop_count: int) -> float:
+    """Combine lexical base confidence with the edition's alias edge weight.
+
+    Diameter, flange, and pressure candidates are ordered by this score so that a
+    declared/accepted mapping's weight (e.g. 0.96 for Class150 -> PN20) shifts the
+    ranking exactly as it does elsewhere in the alias graph.
+    """
+    base = min(max(base_confidence, 0.05), 1.0)
+    clamped = min(max(weight, 0.05), 1.0)
+    return round(math.log(base) + math.log(clamped) - 0.12 * float(max(0, hop_count)), 6)

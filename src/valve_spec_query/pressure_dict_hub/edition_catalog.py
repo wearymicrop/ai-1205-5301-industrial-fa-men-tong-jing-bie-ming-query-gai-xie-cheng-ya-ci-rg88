@@ -13,6 +13,11 @@ from valve_spec_query.core.wal_vault import (
     utc_now_iso,
 )
 from valve_spec_query.flange_canon_map.contracts import AliasEdge
+from valve_spec_query.flange_canon_map.edition_graph import (
+    alias_graph_digest,
+    materialize_effective_aliases,
+    merge_baseline_edges,
+)
 
 from .contracts import EditionSnapshot, PressureRatingCurve, WindowOverlapConflict
 
@@ -59,14 +64,22 @@ def compute_edition_digest(
     ratings: Sequence[PressureRatingCurve],
     aliases: Sequence[AliasEdge],
 ) -> str:
-    """Compute canonical SHA-256 digest of ratings and alias rules."""
+    """Compute canonical SHA-256 digest of ratings and effective alias rules."""
     payload = {
         "ratings": [
             (r.standard_code, r.pressure_class, r.material_grade, round(r.temp_c, 3), round(r.max_mpa, 4))
             for r in sorted(ratings, key=lambda x: (x.standard_code, x.pressure_class, x.material_grade, x.temp_c))
         ],
         "aliases": [
-            (a.src_term, a.dst_term, a.category, a.standard_system, round(a.weight, 4))
+            (
+                a.src_term,
+                a.dst_term,
+                a.category,
+                a.standard_system,
+                round(a.weight, 4),
+                a.origin,
+                a.source_edition_id,
+            )
             for a in sorted(aliases, key=lambda x: (x.src_term, x.dst_term, x.category))
         ],
     }
@@ -146,7 +159,13 @@ class PressureDictCatalog:
         status: str = "DRAFT",
         notes: str = "",
     ) -> EditionSnapshot:
-        """Persist a new pressure dictionary edition and validate UTC half-open window."""
+        """Persist a new pressure dictionary edition and validate UTC half-open window.
+
+        The ``aliases`` argument holds the edition's *declared* rules only.  The
+        effective alias graph is materialized against the currently ACTIVE edition
+        of the same namespace and stored alongside the edition so that resolution
+        and replay share one immutable graph.
+        """
         start_dt = parse_utc_iso(effective_from)
         end_dt = parse_utc_iso(effective_to)
         if start_dt >= end_dt:
@@ -154,7 +173,30 @@ class PressureDictCatalog:
                 "INVALID_EFFECTIVE_WINDOW",
                 f"Edition {edition_id} has invalid window [{effective_from}, {effective_to})",
             )
-        digest = compute_edition_digest(ratings, aliases)
+        prior_effective, prior_edition_id = self._active_effective_aliases(namespace)
+        # Persist the *declared* rules verbatim so promotion can recompose against
+        # whatever edition is ACTIVE at cutover time.
+        declared = tuple(
+            AliasEdge(
+                src_term=a.src_term,
+                dst_term=a.dst_term,
+                category=a.category,
+                standard_system=a.standard_system,
+                weight=a.weight,
+                bidirectional=a.bidirectional,
+                origin="declared",
+                source_edition_id=edition_id,
+                retract=a.retract,
+            )
+            for a in aliases
+        )
+        if prior_edition_id is None and not prior_effective:
+            # First edition in the namespace: the built-in baseline is declared by
+            # this edition (not "inherited" from a source that never existed).
+            declared = merge_baseline_edges(declared)
+        effective = materialize_effective_aliases(declared, prior_effective, edition_id, prior_edition_id)
+        digest = compute_edition_digest(ratings, effective)
+        graph_digest = alias_graph_digest(effective)
         now = utc_now_iso()
         with self.vault.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -167,8 +209,8 @@ class PressureDictCatalog:
                 raise ValveSpecError("DUPLICATE_EDITION_ID", f"Edition {edition_id} already exists")
             conn.execute(
                 "INSERT INTO dict_editions (edition_id, namespace, version_num, lock_version, status, "
-                "effective_from, effective_to, dict_digest, notes, created_at, updated_at) "
-                "VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
+                "effective_from, effective_to, dict_digest, alias_graph_digest, notes, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     edition_id,
                     namespace,
@@ -177,6 +219,7 @@ class PressureDictCatalog:
                     effective_from,
                     effective_to,
                     digest,
+                    graph_digest,
                     notes,
                     now,
                     now,
@@ -188,14 +231,70 @@ class PressureDictCatalog:
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (edition_id, r.standard_code, r.pressure_class, r.material_grade, r.temp_c, r.max_mpa),
                 )
-            for a in aliases:
+            for a in declared:
                 conn.execute(
-                    "INSERT INTO alias_rules (edition_id, src_term, dst_term, category, standard_system, weight) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (edition_id, a.src_term, a.dst_term, a.category, a.standard_system, a.weight),
+                    "INSERT INTO alias_declared_rules (edition_id, src_term, dst_term, category, "
+                    "standard_system, weight, bidirectional, retract) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        edition_id,
+                        a.src_term,
+                        a.dst_term,
+                        a.category,
+                        a.standard_system,
+                        a.weight,
+                        1 if a.bidirectional else 0,
+                        1 if a.retract else 0,
+                    ),
+                )
+            for a in effective:
+                conn.execute(
+                    "INSERT INTO alias_rules (edition_id, src_term, dst_term, category, standard_system, "
+                    "weight, origin, source_edition_id, retract) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        edition_id,
+                        a.src_term,
+                        a.dst_term,
+                        a.category,
+                        a.standard_system,
+                        a.weight,
+                        a.origin,
+                        a.source_edition_id,
+                        1 if a.retract else 0,
+                    ),
                 )
             conn.commit()
         return self.load_edition(edition_id)
+
+    def _active_effective_aliases(
+        self,
+        namespace: str,
+    ) -> tuple[tuple[AliasEdge, ...], str | None]:
+        """Return the effective alias graph of the current ACTIVE edition."""
+        rows = self.vault.fetch_all(
+            "SELECT edition_id FROM dict_editions WHERE namespace = ? AND status = 'ACTIVE' "
+            "ORDER BY version_num DESC, edition_id DESC",
+            (namespace,),
+        )
+        if not rows:
+            return (), None
+        parent = self.load_edition(str(rows[0]["edition_id"]))
+        return self.graph_edges(parent), parent.edition_id
+
+    @staticmethod
+    def graph_edges(snapshot: EditionSnapshot) -> tuple[AliasEdge, ...]:
+        """Return the effective graph stored for an edition (baseline fallback for legacy rows)."""
+        return snapshot.aliases if snapshot.aliases else merge_baseline_edges(())
+
+    def rematerialize_effective_aliases(
+        self,
+        edition_id: str,
+        declared_aliases: Sequence[AliasEdge],
+        prior_effective_aliases: Sequence[AliasEdge],
+        prior_edition_id: str | None,
+    ) -> tuple[AliasEdge, ...]:
+        """Compose declared rules over a prior graph without persisting (for gating)."""
+        return materialize_effective_aliases(declared_aliases, prior_effective_aliases, edition_id, prior_edition_id)
+
 
     def load_edition(self, edition_id: str) -> EditionSnapshot:
         """Load complete EditionSnapshot by ID."""
@@ -211,10 +310,63 @@ class PressureDictCatalog:
             (edition_id,),
         )
         alias_rows = self.vault.fetch_all(
-            "SELECT src_term, dst_term, category, standard_system, weight "
-            "FROM alias_rules WHERE edition_id = ? ORDER BY src_term, dst_term",
+            "SELECT src_term, dst_term, category, standard_system, weight, "
+            "origin, source_edition_id, retract "
+            "FROM alias_rules WHERE edition_id = ? ORDER BY category, src_term, dst_term",
             (edition_id,),
         )
+        declared_rows = self.vault.fetch_all(
+            "SELECT src_term, dst_term, category, standard_system, weight, bidirectional, retract "
+            "FROM alias_declared_rules WHERE edition_id = ? ORDER BY category, src_term, dst_term",
+            (edition_id,),
+        )
+        effective_aliases = tuple(
+            AliasEdge(
+                src_term=a["src_term"],
+                dst_term=a["dst_term"],
+                category=a["category"],
+                standard_system=a["standard_system"],
+                weight=float(a["weight"]),
+                origin=str(a.get("origin") or "declared"),
+                source_edition_id=a.get("source_edition_id"),
+                retract=bool(a.get("retract")),
+            )
+            for a in alias_rows
+        )
+        if declared_rows:
+            declared_aliases = tuple(
+                AliasEdge(
+                    src_term=a["src_term"],
+                    dst_term=a["dst_term"],
+                    category=a["category"],
+                    standard_system=a["standard_system"],
+                    weight=float(a["weight"]),
+                    bidirectional=bool(a.get("bidirectional")),
+                    origin="declared",
+                    source_edition_id=edition_id,
+                    retract=bool(a.get("retract")),
+                )
+                for a in declared_rows
+            )
+        elif effective_aliases:
+            # Legacy editions stored only one alias set; treat it as declared so a
+            # later promotion can still recompose correctly over the active graph.
+            declared_aliases = tuple(
+                AliasEdge(
+                    src_term=a.src_term,
+                    dst_term=a.dst_term,
+                    category=a.category,
+                    standard_system=a.standard_system,
+                    weight=a.weight,
+                    bidirectional=a.bidirectional,
+                    origin="declared",
+                    source_edition_id=edition_id,
+                    retract=a.retract,
+                )
+                for a in effective_aliases
+            )
+        else:
+            declared_aliases = ()
         return EditionSnapshot(
             edition_id=row["edition_id"],
             namespace=row["namespace"],
@@ -224,8 +376,10 @@ class PressureDictCatalog:
             effective_from=row["effective_from"],
             effective_to=row["effective_to"],
             dict_digest=row["dict_digest"],
+            alias_graph_digest=str(row.get("alias_graph_digest", "") or ""),
             ratings=tuple(PressureRatingCurve(**r) for r in rating_rows),
-            aliases=tuple(AliasEdge(**a) for a in alias_rows),
+            aliases=effective_aliases,
+            declared_aliases=declared_aliases,
         )
 
     def detect_window_overlaps(self, namespace: str, statuses: tuple[str, ...] = ("ACTIVE", "STAGED")) -> list[WindowOverlapConflict]:

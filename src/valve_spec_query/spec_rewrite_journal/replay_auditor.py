@@ -28,13 +28,15 @@ class RewriteJournalStore:
         jid = journal_id or f"jr-{uuid.uuid4().hex[:12]}"
         created_at = utc_now_iso()
         tree_json = json.dumps(result.to_dict(), ensure_ascii=False)
+        graph_json = json.dumps([dict(e) for e in result.alias_graph], ensure_ascii=False)
         with self.vault.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT INTO rewrite_journal "
                 "(journal_id, raw_query, norm_query, edition_id, config_digest, "
-                "operating_temp_c, operating_pressure_mpa, tree_hash, tree_json, blocked_count, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "operating_temp_c, operating_pressure_mpa, tree_hash, tree_json, "
+                "alias_graph_digest, alias_graph_json, blocked_count, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     jid,
                     result.raw_query,
@@ -45,6 +47,8 @@ class RewriteJournalStore:
                     operating_pressure_mpa,
                     result.tree_hash,
                     tree_json,
+                    result.alias_graph_digest,
+                    graph_json,
                     len(result.blocked_tickets),
                     created_at,
                 ),
@@ -80,6 +84,7 @@ class RewriteJournalStore:
             tree_hash=result.tree_hash,
             blocked_count=len(result.blocked_tickets),
             created_at=created_at,
+            alias_graph_digest=result.alias_graph_digest,
         )
 
     def fetch_entry(self, journal_id: str) -> tuple[JournalEntry, dict[str, object]]:
@@ -101,14 +106,26 @@ class RewriteJournalStore:
             tree_hash=str(row["tree_hash"]),
             blocked_count=int(row["blocked_count"]),
             created_at=str(row["created_at"]),
+            alias_graph_digest=str(row.get("alias_graph_digest", "") or ""),
         )
         return entry, json.loads(str(row["tree_json"]))
+
+    def fetch_raw_alias_graph(self, journal_id: str) -> str:
+        """Return the alias graph JSON recorded alongside a journal entry."""
+        row = self.vault.fetch_one(
+            "SELECT alias_graph_json FROM rewrite_journal WHERE journal_id = ?",
+            (journal_id,),
+        )
+        if row is None:
+            raise ValveSpecError("JOURNAL_NOT_FOUND", f"Journal entry {journal_id} not found")
+        return str(row.get("alias_graph_json", "") or "[]")
 
     def list_recent(self, limit: int = 20) -> list[JournalEntry]:
         """List recent journal records ordered newest-first."""
         rows = self.vault.fetch_all(
             "SELECT journal_id, raw_query, norm_query, edition_id, config_digest, "
-            "operating_temp_c, operating_pressure_mpa, tree_hash, blocked_count, created_at "
+            "operating_temp_c, operating_pressure_mpa, tree_hash, blocked_count, "
+            "alias_graph_digest, created_at "
             "FROM rewrite_journal ORDER BY rowid DESC LIMIT ?",
             (max(1, limit),),
         )
@@ -124,6 +141,7 @@ class RewriteJournalStore:
                 tree_hash=str(r["tree_hash"]),
                 blocked_count=int(r["blocked_count"]),
                 created_at=str(r["created_at"]),
+                alias_graph_digest=str(r.get("alias_graph_digest", "") or ""),
             )
             for r in rows
         ]

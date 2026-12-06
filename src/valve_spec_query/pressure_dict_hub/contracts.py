@@ -53,9 +53,11 @@ class EditionSnapshot:
     dict_digest: str
     ratings: tuple[PressureRatingCurve, ...]
     aliases: tuple[AliasEdge, ...]
+    alias_graph_digest: str = ""
+    declared_aliases: tuple[AliasEdge, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize edition snapshot including curves and alias count."""
+        """Serialize edition snapshot including curves and alias provenance."""
         return {
             "edition_id": self.edition_id,
             "namespace": self.namespace,
@@ -65,6 +67,11 @@ class EditionSnapshot:
             "effective_from": self.effective_from,
             "effective_to": self.effective_to,
             "dict_digest": self.dict_digest,
+            "alias_graph_digest": self.alias_graph_digest,
             "rating_count": len(self.ratings),
             "alias_count": len(self.aliases),
+            "inherited_alias_categories": sorted(
+                {a.category for a in self.aliases if a.origin == "inherited"}
+            ),
+            "declared_alias_count": sum(1 for a in self.aliases if a.origin == "declared"),
         }

@@ -20,6 +20,7 @@ class RewriteBranch:
     pressure_class: str
     material_grade: str
     safety_status: str
+    slot_provenance: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rewrite branch to dictionary."""
@@ -32,6 +33,7 @@ class RewriteBranch:
             "pressure_class": self.pressure_class,
             "material_grade": self.material_grade,
             "safety_status": self.safety_status,
+            "slot_provenance": [dict(p) for p in self.slot_provenance],
         }
 
 
@@ -50,6 +52,10 @@ class RewriteTreeResult:
     blocked_tickets: tuple[OverpressureBlockTicket, ...]
     ood_rejected: bool
     tree_hash: str
+    alias_graph_digest: str = ""
+    alias_graph: tuple[dict[str, Any], ...] = ()
+    inherited_categories: tuple[str, ...] = ()
+    alias_graph_summary: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rewrite tree result to JSON-ready dictionary."""
@@ -61,6 +67,10 @@ class RewriteTreeResult:
             "config_digest": self.config_digest,
             "cache_key": self.cache_key,
             "cache_hit": self.cache_hit,
+            "alias_graph_digest": self.alias_graph_digest,
+            "alias_graph": [dict(e) for e in self.alias_graph],
+            "inherited_categories": list(self.inherited_categories),
+            "alias_graph_summary": dict(self.alias_graph_summary) if self.alias_graph_summary else None,
             "branches": [b.to_dict() for b in self.branches],
             "blocked_tickets": [t.to_dict() for t in self.blocked_tickets],
             "ood_rejected": self.ood_rejected,

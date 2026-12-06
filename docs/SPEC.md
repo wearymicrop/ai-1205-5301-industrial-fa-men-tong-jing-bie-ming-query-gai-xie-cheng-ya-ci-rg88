@@ -5,7 +5,7 @@
 严格遵循单向无环（DAG）依赖：
 
 1. `dn_pn_lexer` → 无内部业务依赖。输入 `raw_query: str`，输出 `LexerReport`（含每个 `LexedToken` 的原始字符 `[start, end)` 偏移、NFKC 规整串与 `TokenKind`）。
-2. `flange_canon_map` → 无下游依赖。输入 `AliasEdge` 列表与待解析词项，经 Tarjan SCC 检环后输出 `CanonResolution` 与 `CycleDiagnostic`。
+2. `flange_canon_map` → 无下游依赖。输入 `AliasEdge` 列表与待解析词项，经 Tarjan SCC 检环后输出 `CanonResolution` 与 `CycleDiagnostic`。换版时 `edition_graph.materialize_effective_aliases` 将新版局部声明按 `(src_term, category)` 叠加到上一 ACTIVE 生效图：改写的源词以新版权重替换旧目标，未触及源词以 `origin=inherited` 沿用，`retract` 墓碑撤销指定源词。
 3. `pressure_dict_hub` → 仅依赖 `core.wal_vault` 与 `flange_canon_map.contracts`。管理承压-温度曲线与 `[effective_from, effective_to)` 半开 UTC 生效区间。
 4. `overpressure_blocker` → 依赖 `core.wal_vault` 与 `pressure_dict_hub.service`。输出 `CalibrationAssessment` 与 `OverpressureBlockTicket`。
 5. `valve_beam_rewriter` → 依赖 `dn_pn_lexer.contracts`、`flange_canon_map.service`、`pressure_dict_hub.service`、`overpressure_blocker`。输出 `RewriteTreeResult`。
@@ -30,3 +30,9 @@
 | `OVERPRESSURE_BLOCK` | 目标承压等级在工况温度下允许压力低于操作压力 |
 | `OOD_SPEC_REJECTED` | 未知/噪声检索词自由能超出 OOD 阈值 |
 | `LOW_CONFIDENCE_REJECTED` | 温度校准后最大置信度低于阈值 |
+
+## 4. 别名图换版与回放绑定
+
+- **一次性切换**：通径（DIAMETER）、法兰（FLANGE）、压力（PRESSURE）别名一律在换版时物化为同一生效图，`ValveBeamRewriterService` 不再对通径/法兰回落到静态 `DEFAULT_SPEC_EDGES`。
+- **沿用可分辨**：结果携带 `inherited_categories` 与 `alias_graph_summary`（含 `fully_inherited_categories`、`partially_declared_categories`）；每个分支的 `slot_provenance` 标注 `origin`、`weight`、`source_edition_id`。候选排序使用该版权重（`combine_base_and_alias_score`）。
+- **回放绑定实际别名图**：落账写入 `alias_graph_digest` 与 `alias_graph_json`；`replay` 以记录的图解析别名（`alias_graph_bound=True`），换版后旧账既不会丢失原版图，也不被废止映射污染。

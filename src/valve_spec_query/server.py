@@ -45,7 +45,13 @@ def _handle_lex(runtime: ValveSpecRuntime, _params: dict[str, str], body: dict[s
 
 def _handle_canon_resolve(runtime: ValveSpecRuntime, _params: dict[str, str], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     term = str(body.get("term", ""))
-    return HTTPStatus.OK, runtime.canon.resolve(term).to_dict()
+    edition_id = body.get("edition_id")
+    canon = (
+        runtime.dict_hub.canon_service_for_edition(str(edition_id))
+        if edition_id
+        else runtime.dict_hub.canon_service_for_edition(runtime.dict_hub.get_active_edition().edition_id)
+    )
+    return HTTPStatus.OK, canon.resolve(term).to_dict()
 
 
 def _handle_rewrite(runtime: ValveSpecRuntime, _params: dict[str, str], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -78,6 +84,8 @@ def _handle_edition_stage(runtime: ValveSpecRuntime, _params: dict[str, str], bo
             category=str(a.get("category", "PRESSURE")),
             standard_system=str(a.get("standard_system", "GB/T")),
             weight=float(a.get("weight", 1.0)),
+            bidirectional=bool(a.get("bidirectional", False)),
+            retract=bool(a.get("retract", False)),
         )
         for a in body.get("aliases", [])
     ]

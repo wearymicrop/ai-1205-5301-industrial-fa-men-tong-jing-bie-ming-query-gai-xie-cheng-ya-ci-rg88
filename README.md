@@ -8,7 +8,7 @@
 
 - `src/valve_spec_query/core/wal_vault.py`：`sqlite3.Row` 字典工厂 WAL 存储与乐观锁事务控制
 - `src/valve_spec_query/dn_pn_lexer/`：显式字符 FSM 扫描器与 Unicode/NFKC 原串 `[start, end)` 偏移对齐
-- `src/valve_spec_query/flange_canon_map/`：国标/美标等价图与 Tarjan 强连通分量环路检测打破
+- `src/valve_spec_query/flange_canon_map/`：国标/美标等价图与 Tarjan 强连通分量环路检测打破；`edition_graph` 负责按 `(src_term, category)` 将新版局部别名叠加到上一 ACTIVE 生效图（未触及源词标记 `inherited`，`retract` 墓碑撤销）
 - `src/valve_spec_query/pressure_dict_hub/`：承压-温度降额词典仓储、分段线性插值与半开 UTC 生效窗仲裁
 - `src/valve_spec_query/overpressure_blocker/`：Max-shifted LogSumExp/Softmax 稳定校准、能量 OOD 拒识与超压禁代件拦截
 - `src/valve_spec_query/valve_beam_rewriter/`：长度惩罚 + n-gram 阻断 + 槽位语法掩码束搜索，以及 SHA-256 配置指纹缓存失效

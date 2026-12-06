@@ -8,6 +8,7 @@ from valve_spec_query.core.wal_vault import (
     parse_utc_iso,
     utc_now_iso,
 )
+from valve_spec_query.flange_canon_map.contracts import AliasEdge
 from valve_spec_query.flange_canon_map.service import FlangeCanonService
 from valve_spec_query.pressure_dict_hub.contracts import EditionSnapshot
 from valve_spec_query.pressure_dict_hub.service import PressureDictHubService
@@ -35,8 +36,11 @@ class OptimisticEditionGate:
 
     def validate_before_activation(self, snapshot: EditionSnapshot) -> None:
         """Verify alias acyclicity and UTC half-open window boundaries prior to activation."""
-        if snapshot.aliases:
-            self.canon_service.assert_acyclic(snapshot.aliases)
+        effective, _prior_id, _digest = self.dict_hub.pending_effective_aliases(
+            snapshot.namespace, snapshot.edition_id
+        )
+        if effective:
+            self.canon_service.assert_acyclic(effective)
         start_dt = parse_utc_iso(snapshot.effective_from)
         end_dt = parse_utc_iso(snapshot.effective_to)
         if start_dt >= end_dt:
@@ -80,12 +84,19 @@ class OptimisticEditionGate:
                 f"Cannot transition {edition_id} from {snapshot.status} to {target_status}",
                 detail={"current_status": snapshot.status, "target_status": target_status},
             )
+        effective_edges: tuple[AliasEdge, ...] | None = None
+        graph_digest = ""
         if target_status == "ACTIVE":
             self.validate_before_activation(snapshot)
-        updated = self.vault.compare_and_swap_edition(
+            effective_edges, _prior, graph_digest = self.dict_hub.pending_effective_aliases(
+                snapshot.namespace, snapshot.edition_id
+            )
+        updated = self.dict_hub.activate_edition_graph(
             edition_id=edition_id,
             expected_lock_version=expected_lock_version,
             new_status=target_status,
+            effective_edges=effective_edges,
+            graph_digest=graph_digest,
             notes=reason,
         )
         return snapshot.status, updated

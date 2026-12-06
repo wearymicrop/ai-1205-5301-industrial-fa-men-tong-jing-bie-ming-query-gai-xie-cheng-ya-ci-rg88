@@ -8,7 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 
 class ValveSpecError(Exception):
@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS dict_editions (
     effective_from TEXT NOT NULL,
     effective_to TEXT NOT NULL,
     dict_digest TEXT NOT NULL,
+    alias_graph_digest TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -148,6 +149,22 @@ CREATE TABLE IF NOT EXISTS alias_rules (
     category TEXT NOT NULL,
     standard_system TEXT NOT NULL,
     weight REAL NOT NULL DEFAULT 1.0,
+    origin TEXT NOT NULL DEFAULT 'declared',
+    source_edition_id TEXT,
+    retract INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (edition_id) REFERENCES dict_editions(edition_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS alias_declared_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    edition_id TEXT NOT NULL,
+    src_term TEXT NOT NULL,
+    dst_term TEXT NOT NULL,
+    category TEXT NOT NULL,
+    standard_system TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    bidirectional INTEGER NOT NULL DEFAULT 0,
+    retract INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (edition_id) REFERENCES dict_editions(edition_id) ON DELETE CASCADE
 );
 
@@ -170,6 +187,8 @@ CREATE TABLE IF NOT EXISTS rewrite_journal (
     operating_pressure_mpa REAL NOT NULL,
     tree_hash TEXT NOT NULL,
     tree_json TEXT NOT NULL,
+    alias_graph_digest TEXT NOT NULL DEFAULT '',
+    alias_graph_json TEXT NOT NULL DEFAULT '[]',
     blocked_count INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -206,9 +225,70 @@ class WalVault:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
+    def _replace_alias_rules(
+        self,
+        conn: sqlite3.Connection,
+        edition_id: str,
+        edges: Sequence[Any],
+    ) -> None:
+        """Rewrite an edition's alias rows with materialized effective edges."""
+        conn.execute("DELETE FROM alias_rules WHERE edition_id = ?", (edition_id,))
+        for edge in edges:
+            conn.execute(
+                "INSERT INTO alias_rules (edition_id, src_term, dst_term, category, standard_system, "
+                "weight, origin, source_edition_id, retract) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    edition_id,
+                    edge.src_term,
+                    edge.dst_term,
+                    edge.category,
+                    edge.standard_system,
+                    edge.weight,
+                    edge.origin,
+                    edge.source_edition_id,
+                    1 if edge.retract else 0,
+                ),
+            )
+
+    def replace_effective_alias_rules(
+        self,
+        edition_id: str,
+        edges: Sequence[Any],
+        graph_digest: str,
+    ) -> None:
+        """Replace an edition's effective graph and its digest in one transaction."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._replace_alias_rules(conn, edition_id, edges)
+            conn.execute(
+                "UPDATE dict_editions SET alias_graph_digest = ? WHERE edition_id = ?",
+                (graph_digest, edition_id),
+            )
+            conn.commit()
+
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._migrate_legacy_columns(conn)
+
+    @staticmethod
+    def _migrate_legacy_columns(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after the initial schema snapshot without data loss."""
+        migrations: tuple[tuple[str, str, str], ...] = (
+            ("dict_editions", "alias_graph_digest", "TEXT NOT NULL DEFAULT ''"),
+            ("alias_rules", "origin", "TEXT NOT NULL DEFAULT 'declared'"),
+            ("alias_rules", "source_edition_id", "TEXT"),
+            ("alias_rules", "retract", "INTEGER NOT NULL DEFAULT 0"),
+            ("rewrite_journal", "alias_graph_digest", "TEXT NOT NULL DEFAULT ''"),
+            ("rewrite_journal", "alias_graph_json", "TEXT NOT NULL DEFAULT '[]'"),
+        )
+        for table, column, ddl in migrations:
+            existing = {
+                row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        conn.commit()
 
     def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         """Execute a read query and materialize sqlite3.Row entries as plain dicts."""
@@ -236,8 +316,15 @@ class WalVault:
         expected_lock_version: int,
         new_status: str,
         notes: str = "",
+        effective_aliases: Sequence[Any] | None = None,
+        alias_graph_digest: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically transition an edition status using optimistic locking."""
+        """Atomically transition an edition status using optimistic locking.
+
+        When ``effective_aliases`` is supplied (on activation) the materialized
+        alias graph is rewritten in the same transaction as the status change, so
+        alias resolution and the recorded cutover bind to one graph snapshot.
+        """
         now = utc_now_iso()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -275,6 +362,13 @@ class WalVault:
             if cur.rowcount != 1:
                 conn.rollback()
                 raise ValveSpecError("STALE_EDITION_CONFLICT", f"Concurrent update detected on {edition_id}")
+            if effective_aliases is not None:
+                self._replace_alias_rules(conn, edition_id, effective_aliases)
+            if alias_graph_digest is not None:
+                conn.execute(
+                    "UPDATE dict_editions SET alias_graph_digest = ? WHERE edition_id = ?",
+                    (alias_graph_digest, edition_id),
+                )
             updated = conn.execute(
                 "SELECT * FROM dict_editions WHERE edition_id = ?",
                 (edition_id,),

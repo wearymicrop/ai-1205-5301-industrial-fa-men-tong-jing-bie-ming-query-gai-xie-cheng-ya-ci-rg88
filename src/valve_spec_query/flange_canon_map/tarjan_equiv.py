@@ -142,6 +142,7 @@ class AliasEquivalenceGraph:
         """Resolve a valve term to its canonical target and reachable equivalents."""
         prio_rank = {std: idx for idx, std in enumerate(standard_priority)}
         visited: dict[str, int] = {term: 0}
+        incoming: dict[str, AliasEdge] = {}
         queue: deque[tuple[str, int]] = deque([(term, 0)])
         best_std = "GB/T"
         best_target = term
@@ -153,6 +154,7 @@ class AliasEquivalenceGraph:
             for edge in self.adj.get(curr, []):
                 if edge.dst_term not in visited:
                     visited[edge.dst_term] = hops + 1
+                    incoming[edge.dst_term] = edge
                     queue.append((edge.dst_term, hops + 1))
                     curr_rank = prio_rank.get(edge.standard_system, 99)
                     best_rank = prio_rank.get(best_std, 99)
@@ -164,12 +166,18 @@ class AliasEquivalenceGraph:
         sinks = [node for node in visited if not self.adj.get(node)]
         if sinks:
             best_target = sorted(sinks, key=lambda n: (-visited[n], n))[0]
-        equivalents = tuple(sorted(visited.keys()))
+
+        canonical_edge = incoming.get(best_target)
         return CanonResolution(
             query_term=term,
             canonical_term=best_target,
             standard_system=best_std,
-            equivalents=equivalents,
+            equivalents=tuple(sorted(visited.keys())),
             conversion_hops=visited.get(best_target, 0),
             cycles_detected=tuple(self.cycles),
+            canonical_weight=canonical_edge.weight if canonical_edge is not None else 1.0,
+            canonical_origin=canonical_edge.origin if canonical_edge is not None else "declared",
+            canonical_source_edition_id=(
+                canonical_edge.source_edition_id if canonical_edge is not None else None
+            ),
         )

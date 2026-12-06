@@ -16,6 +16,11 @@ class FlangeCanonService:
     def __init__(self, edges: Sequence[AliasEdge] | None = None) -> None:
         self._graph = AliasEquivalenceGraph(tuple(edges) if edges is not None else DEFAULT_SPEC_EDGES)
 
+    @classmethod
+    def from_effective_aliases(cls, edges: Sequence[AliasEdge]) -> "FlangeCanonService":
+        """Build a resolver bound to an edition's materialized effective alias graph."""
+        return cls(tuple(edges))
+
     def inspect_cycles(self, edges: Sequence[AliasEdge] | None = None) -> list[CycleDiagnostic]:
         """Detect strongly connected alias cycles without crashing on cyclic inputs."""
         target = AliasEquivalenceGraph(tuple(edges)) if edges is not None else self._graph

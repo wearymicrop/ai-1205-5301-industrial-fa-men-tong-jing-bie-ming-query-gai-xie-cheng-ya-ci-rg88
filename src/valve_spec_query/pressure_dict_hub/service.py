@@ -6,6 +6,12 @@ from typing import Sequence
 
 from valve_spec_query.core.wal_vault import ValveSpecError, WalVault, parse_utc_iso
 from valve_spec_query.flange_canon_map.contracts import AliasEdge
+from valve_spec_query.flange_canon_map.edition_graph import (
+    alias_graph_digest,
+    materialize_effective_aliases,
+    merge_baseline_edges,
+)
+from valve_spec_query.flange_canon_map.service import FlangeCanonService
 
 from .contracts import EditionSnapshot, PressureRatingCurve, WindowOverlapConflict
 from .edition_catalog import (
@@ -111,6 +117,56 @@ class PressureDictHubService:
     def load_edition(self, edition_id: str) -> EditionSnapshot:
         """Load a specific dictionary edition by ID (used for replay and inspection)."""
         return self._catalog.load_edition(edition_id)
+
+    def effective_aliases(self, edition_id: str) -> tuple[AliasEdge, ...]:
+        """Return the materialized effective alias graph bound to an edition."""
+        return self._catalog.graph_edges(self._catalog.load_edition(edition_id))
+
+    def canon_service_for_edition(self, edition_id: str) -> FlangeCanonService:
+        """Build an alias resolver locked to exactly one edition's effective graph."""
+        return FlangeCanonService.from_effective_aliases(self.effective_aliases(edition_id))
+
+    def pending_effective_aliases(
+        self,
+        namespace: str,
+        edition_id: str,
+        declared_aliases: Sequence[AliasEdge] | None = None,
+    ) -> tuple[tuple[AliasEdge, ...], str, str]:
+        """Compose a not-yet-active edition's declared rules over the current ACTIVE graph.
+
+        Returns (effective_edges, prior_edition_id or "", graph_digest).  Used at
+        promotion time so the edition is rewritten atomically to the graph that
+        will actually be used for resolution and replay.
+        """
+        if declared_aliases is None:
+            snapshot = self._catalog.load_edition(edition_id)
+            declared_aliases = snapshot.declared_aliases
+        prior_edges, prior_id = self._catalog._active_effective_aliases(namespace)
+        if prior_id == edition_id:
+            prior_edges = merge_baseline_edges(())
+            prior_id = None
+        declared = tuple(declared_aliases)
+        effective = materialize_effective_aliases(declared, prior_edges, edition_id, prior_id)
+        return effective, prior_id or "", alias_graph_digest(effective)
+
+    def activate_edition_graph(
+        self,
+        edition_id: str,
+        expected_lock_version: int,
+        new_status: str,
+        effective_edges: Sequence[AliasEdge] | None,
+        graph_digest: str = "",
+        notes: str = "",
+    ) -> dict[str, object]:
+        """Persist a materialized effective graph in the same CAS transaction as status."""
+        return self._vault.compare_and_swap_edition(
+            edition_id=edition_id,
+            expected_lock_version=expected_lock_version,
+            new_status=new_status,
+            notes=notes,
+            effective_aliases=effective_edges,
+            alias_graph_digest=graph_digest or None,
+        )
 
     def check_window_conflicts(self, namespace: str = "valve_pressure_core") -> list[WindowOverlapConflict]:
         """Return any overlapping UTC half-open effective windows across ACTIVE/STAGED editions."""
